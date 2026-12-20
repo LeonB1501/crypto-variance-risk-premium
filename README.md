@@ -2,7 +2,7 @@
 
 **BTC and ETH implied volatility (Deribit DVOL) versus subsequent realised volatility, 2021–2026, and how much of the premium survives a realistically hedged short-option book.**
 
-Crypto options are persistently priced above the volatility that later realises. For an options market maker or volatility seller, the question is not whether that premium exists on paper, but how much remains once you sell listed options below the index level, pay the bid-ask spread, hedge delta discretely in the perpetual, pay exchange fees, and pay perpetual funding. This repository measures both: the theoretical variance risk premium (VRP) and the P&L of a delta-hedged short-straddle book built from the same data.
+Crypto options are persistently priced above the volatility that later realises. For an options market maker or volatility seller, the question is not whether that premium exists on paper, but how much remains once you sell listed options below the index level, pay the bid-ask spread, hedge delta discretely in the perpetual, pay exchange fees, and pay perpetual funding. This repository measures the theoretical variance risk premium (VRP) and the P&L of a delta-hedged short-straddle book built from the same data. It then asks two operating questions: when to re-hedge (fixed intervals vs no-trade bands), and how much of the spread a passive quoter keeps after real Deribit fills (trade markouts).
 
 <p align="center"><img src="results/figures/implied_vs_realized.png" width="88%"></p>
 
@@ -25,6 +25,8 @@ Crypto options are persistently priced above the volatility that later realises.
 3. **Most of the edge is in the execution, not the forecast.** DVOL is a model-free, wing-inclusive index; the at-the-money options a desk sells trade below it (on the snapshot, by 2.9 vol pts for BTC and 5.6 for ETH). BTC keeps a positive net edge up to a 7.7-vol-point haircut; ETH's break-even (4.1) is below its measured haircut.
 4. **Funding is a hidden, crypto-specific cost of hedging short gamma.** The average hedge delta is close to zero (+0.04), yet funding costs ~24 bp of notional per 30-day trade. That is ≈1 vol pt, as much as daily rebalancing fees. Cause: after rallies the hedge is long the perpetual, which is exactly when funding is high (correlation 0.24).
 5. **Beyond ~8h, faster hedging buys little risk reduction.** P&L dispersion is dominated by realised-vs-implied variance mismatch, not discretisation noise (the dashed lines below). Going from 8h to 1h rebalancing cuts the BTC standard deviation from 15.6 to 14.5 vol pts, but adds 41 bp of perpetual fees per trade.
+6. **Hedge on a band, not the clock.** A Whalley–Wilmott no-trade band (a classic cost-optimal hedging rule) dominates every fixed interval for BTC. At 22 bp of perpetual fees it reaches a lower P&L standard deviation (15.4 vol pts) than 8-hourly hedging does at 29 bp (15.6). For ETH, the May 2021 crash reverses the ranking: frequent re-hedging of a short-gamma book whipsawed and locked in losses. Excluding April–June 2021 starts, the band wins again.
+7. **Passive fills keep most of their edge, except large ETH trades.** On about 4,700 real Deribit option trades from 19–20 Dec 2026 (3,370 after filters), the passive side earned 0.40 (BTC) and 0.32 (ETH) vol pts per unit vega against the mark at the fill. Delta-hedged, BTC still keeps 0.35 after 15 minutes. In ETH, the largest 10% of screen trades lose more than half their edge within 15 minutes (0.43 → 0.16), consistent with informed flow. This is a one-day sample with wide confidence intervals: a hypothesis, not a result.
 
 ## Research background
 
@@ -34,7 +36,9 @@ This project:
 
 * **reproduces the VRP methodology** (Carr & Wu, 2009) on 5.5 years of Deribit DVOL and hourly index data for BTC and ETH, with Newey-West inference for overlapping windows, a Christensen & Prabhala (1998) forecasting regression and regime splits;
 * **validates the inputs** against a live option snapshot: DVOL rebuilt from raw quotes, put-call parity for inverse options, and the DVOL-to-ATM gap and quoted spreads;
-* **extends it (independent contribution)** with a discretely delta-hedged short-straddle backtest. It measures how much of the paper premium survives execution haircuts, rebalancing frequency, Deribit fees and perpetual funding.
+* **extends it (independent contribution)** with a discretely delta-hedged short-straddle backtest. It measures how much of the paper premium survives execution haircuts, rebalancing frequency, Deribit fees and perpetual funding;
+* **compares hedging rules**: fixed intervals against fixed delta bands and the Whalley & Wilmott (1997) band, on the same cost-and-funding engine;
+* **measures adverse selection on real fills**: an effective/realised-spread decomposition (Huang & Stoll, 1997) of recent Deribit option trades, marked out over 1 minute to 4 hours.
 
 ## Mathematical formulation
 
@@ -74,6 +78,23 @@ $$
 
 where $f$ is the hourly perpetual funding rate. With $N$ rebalances and realised = implied, the discretisation error has standard deviation $\approx \sqrt{\pi/4}\,\sigma\,\mathcal{V}/\sqrt N$ (Derman, 1999), where $\mathcal{V}$ is vega. The simulation reproduces this within 15% on GBM paths (`tests/test_core.py`). P&L is reported in **vol points of initial vega** (1 vol pt ≈ 23 bp of underlying notional for a 30-day ATM straddle).
 
+**No-trade bands.** Instead of re-hedging on a clock, check every hour and trade only when the position $q$ leaves a band around the target delta $\Delta$. A fixed band re-hedges fully once $|\Delta - q| > b$. The Whalley & Wilmott (1997) band is asymptotically optimal under proportional cost $\lambda$ and exponential utility with risk aversion $\gamma$. It trades only to the nearest band edge, with half-width
+
+$$
+H = \left(\frac{3}{2}\,\frac{\lambda\, S\, \Gamma^2}{\gamma}\right)^{1/3}.
+$$
+
+It widens where gamma is large relative to the hedging benefit and narrows where it is not. We set $\gamma = \gamma'/S_0$ so the parameter $\gamma'$ is scale-free.
+
+**Trade markouts.** For a trade at price $P$ with taker sign $s$ ($+1$ if the taker bought) and fair value $V_t$ (Deribit mark), the passive side's edge and its markout after horizon $\tau$ are
+
+$$
+\text{edge} = s\,(P - V_t), \qquad
+\text{markout}(\tau) = \text{edge} - s\big(V_{t+\tau} - V_t - \Delta_t (F_{t+\tau} - F_t)\big).
+$$
+
+The difference is the price impact (adverse selection) after hedging delta at the fill. $V_{t+\tau}$ reprices the option with Black-76 at the new forward and its mark IV shifted by the change in DVOL, with time to expiry held fixed so the markout measures information, not theta. Averages are vega-weighted: P&L per unit of vega traded. Standard errors are clustered by hour.
+
 ## Methodology and assumptions
 
 | Item | Choice |
@@ -86,6 +107,8 @@ where $f$ is the hourly perpetual funding rate. With $N$ rebalances and realised
 | Execution haircut | DVOL − 30d ATM IV (2.9 BTC / 5.6 ETH) + median ATM half-spread (0.39 / 0.58 vol pts), measured on a snapshot taken 2026-12-20 |
 | Hedging vol | Constant sale volatility (implied-vol hedging); no smile-adjusted delta |
 | Settlement | Held to expiry, cash-settled; P&L in USD with the premium converted at inception |
+| Band hedging | Hourly checks; fixed bands $b \in \{0.02, \dots, 0.3\}$ in straddle delta; Whalley–Wilmott $\gamma' \in \{1, \dots, 100\}$ with $\lambda$ = 5 bp |
+| Markout sample | All public BTC/ETH option trades Deribit serves (≈ last 24h); combo legs and options within 1 day of expiry excluded; buckets with < 30 trades (e.g. block trades) not reported |
 
 **Validation on the live surface** (`cvrp/surface.py`, snapshot of 998 BTC / 798 ETH options):
 
@@ -141,15 +164,49 @@ The ETH equivalent (haircut 6.2 vol pts) has a net mean between −2.0 and +1.0 
 
 <p align="center"><img src="results/figures/hedged_pnl_timeline.png" width="88%"></p>
 
+### Extension: when to re-hedge
+
+<p align="center"><img src="results/figures/hedging_band_frontier.png" width="98%"></p>
+
+Same book as above, hedges checked hourly (selected rows; full tables in `results/tables.md`):
+
+| BTC | Mean net (vol pts) | NW t | Std | 5% CVaR | Perp fees (bp) |
+|---|---:|---:|---:|---:|---:|
+| Fixed 24h | 4.3 | 2.8 | 18.2 | −32.6 | 19.2 |
+| Fixed 8h | 5.5 | 4.0 | 15.6 | −24.0 | 28.8 |
+| Fixed band 0.1 | 4.8 | 3.6 | 15.2 | −22.4 | 29.1 |
+| Whalley–Wilmott γ′ = 30 | 5.1 | 3.7 | 15.9 | −24.4 | 18.2 |
+| Whalley–Wilmott γ′ = 100 | 5.2 | 3.9 | **15.4** | −22.9 | **21.9** |
+
+For BTC, the Whalley–Wilmott curve lies below the fixed-interval curve everywhere. At γ′ = 30 it costs less in fees than daily hedging (18.2 vs 19.2 bp) with risk close to 8-hourly hedging (15.9 vs 15.6). It trades more often than a fixed band, but in small size near the band edge, so its fee bill is lower.
+
+For ETH, the full-sample ranking is distorted by a handful of trades opened in April–May 2021. In the second half of May 2021, ETH moved up to 24% within six hours and reversed repeatedly (18 hourly moves larger than 5%). A short-gamma book that re-hedged every hour sold after each drop and bought after each rebound, crystallising the realised variance at its most expensive. The 8h hedge did not. Without April–June 2021 starts, ETH follows the BTC pattern: WW γ′ = 100 has a standard deviation of 16.9 at 24.6 bp, against 17.1 at 29.6 bp for 8h. The practical reading: bands are the better default, but in crash regimes with violent intraday reversals the hedger needs a wider band, or a deliberate decision not to chase.
+
+### Extension: what a passive quoter keeps
+
+<p align="center"><img src="results/figures/trade_markouts.png" width="95%"></p>
+
+Delta-hedged markouts of Deribit option trades, 2026-12-19 20:00 to 2026-12-20 20:00 UTC (vol pts per unit vega; SE clustered by hour in parentheses):
+
+| | Trades | At fill | 5m | 15m | 1h |
+|---|---:|---:|---:|---:|---:|
+| BTC, all screen + block (ex combos) | 2,124 | 0.40 (0.11) | 0.37 (0.10) | 0.35 (0.09) | 0.39 (0.12) |
+| BTC, largest 10% of screen trades | 211 | 0.29 (0.11) | 0.26 (0.10) | 0.24 (0.10) | 0.11 (0.11) |
+| ETH, all (ex combos) | 1,246 | 0.32 (0.08) | 0.18 (0.09) | 0.15 (0.10) | 0.14 (0.17) |
+| ETH, largest 10% of screen trades | 125 | 0.43 (0.11) | 0.24 (0.11) | 0.16 (0.12) | 0.18 (0.21) |
+
+The edge at the fill (0.3–0.4 vol pts) matches the ATM half-spread measured on the snapshot (0.39 BTC / 0.58 ETH): trades print close to the touch, and the passive side earns roughly half the quoted spread. In BTC, almost all of it survives the first 15 minutes after delta hedging. In ETH, about half is gone within 5 minutes, and the loss concentrates in the largest trades. That is the signature of informed flow, and the reason quoting size should be priced separately from quoting width. One day of data cannot separate this from chance: the confidence bands overlap, and longer horizons are dominated by market-wide vol moves. `scripts/record_trades.py` grows the sample with each run.
+
 ## Trading implications
 
 These follow from the results above. Points marked *hypothesis* are not tested here.
 
 * **Quote DVOL, but price against ATM.** DVOL overstates what a desk selling ATM options receives by the wing premium plus the spread. The 2.9–5.6 vol-point gap observed is of the same order as the whole premium. A strategy signal built on "DVOL vs realised" needs to be re-expressed in the instruments actually traded.
 * **Condition vol supply on the level of implied vol.** The premium is concentrated in high-IV regimes, which are also when the worst losses start (May 2021, May–June 2022). Sizing short-vega inventory by the IV level, and sizing the tail by CVaR rather than standard deviation, matches the data better than a constant short-vol book.
-* **Rebalance on risk, not on the clock.** Once rebalancing is more frequent than ~8h, P&L dispersion is set by realised-vs-implied variance, not by hedging noise, and extra rebalances mainly add fees. *Hypothesis:* delta bands or gamma-scaled thresholds should dominate fixed intervals. That is a natural next experiment.
+* **Rebalance on risk, not on the clock.** Once rebalancing is more frequent than ~8h, P&L dispersion is set by realised-vs-implied variance, not by hedging noise. A gamma-aware no-trade band delivers 8h-level risk at daily-level fees for BTC. The band's risk-aversion parameter is a natural live knob: tighten it when inventory is large, widen it in crash regimes with intraday reversals, where chasing delta locks in losses.
+* **Price size, not just width.** Fills earn roughly half the quoted spread against mark. In the ETH sample, large screen trades give most of it back within minutes. *Hypothesis* (one day of data): skewing or widening quotes for size, or hedging vega faster after large fills, would retain more edge than a uniform spread.
 * **Treat funding as a cost of short gamma.** Funding correlates with the hedge sign: the desk is long perps after rallies, when funding is richest. Monitoring funding-weighted delta (or hedging with dated futures in high-funding regimes) is worth ≈1 vol pt per month at observed rates.
-* **Monitor:** DVOL − ATM IV, ATM bid-ask in vol points, trailing realised vol vs DVOL, funding rate × net perp position, and short-vega exposure by IV regime.
+* **Monitor:** DVOL − ATM IV, ATM bid-ask in vol points, trailing realised vol vs DVOL, funding rate × net perp position, short-vega exposure by IV regime, and 5–15-minute markouts by trade size.
 
 ## Robustness and limitations
 
@@ -158,6 +215,8 @@ These follow from the results above. Points marked *hypothesis* are not tested h
 * **Overlap and sample size.** 2,037 daily observations of a 30-day horizon are about 68 independent months. Means use Newey-West errors, but the annualised Sharpe ratios in `tables.md` are per-trade means/stds scaled by √(365/30) and should be read as descriptive. The hump at 8h is within sampling error.
 * **Model risk in the hedge.** Deltas use Black-76 at the sale volatility; smile-adjusted (sticky-strike/sticky-delta) or minimum-variance deltas could reduce variance. The perpetual is assumed to track the index, and its basis is ignored apart from funding.
 * **Inverse settlement.** P&L is computed in USD. A coin-margined desk also carries the coin exposure of premium and margin, which is not modelled.
+* **Band results are regime-dependent.** The ETH ranking flips with or without April–June 2021, so the band comparison rests on the BTC sample and the ETH sample outside that crash. Bands are checked hourly; a live system checking continuously would trade more often, with smaller adjustments.
+* **Markouts: one day, model fair value.** The trade sample covers about 24 hours (the window Deribit's public API serves). The fair value is Deribit's own mark price, itself a model. The later repricing shifts IV in parallel by the DVOL change, ignoring skew moves, and uses the perpetual as the forward proxy. It measures the passive side in aggregate, not any particular market maker's fills or queue position.
 * **Realised-variance sampling.** Using 30 daily instead of 720 hourly returns barely changes the result (BTC mean IV − RV: 7.6 vs 7.3 vol pts; ETH 4.3 vs 5.1). The hourly/daily variance ratio is 0.98 (BTC) and 1.00 (ETH), so the premium is not an artefact of intraday mean reversion.
 
 ## Reproduction
@@ -165,11 +224,12 @@ These follow from the results above. Points marked *hypothesis* are not tested h
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-python scripts/run_all.py --haircuts BTC=3.30,ETH=6.16  # ~1 min; downloads ~3 MB from Deribit's public API
-pytest                                                   # 9 tests: pricing, model-free variance, look-ahead, hedging error
+python scripts/run_all.py --haircuts BTC=3.30,ETH=6.16  # ~2 min; downloads ~5 MB from Deribit's public API
+pytest                                                   # 11 tests: pricing, model-free variance, look-ahead, hedging error, bands, markouts
+python scripts/record_trades.py                          # optional, run daily: grows the markout sample
 ```
 
-The history window is fixed (2021-03-24 → 2026-12-20), so all VRP and backtest results are deterministic given the data. On first run the script also takes a *new* live option snapshot; the `--haircuts` flag pins the hedging tables to the published values, while the snapshot-validation table reflects the day you run it. Raw and derived market data are cached in `data/` and not committed. Deribit data is fetched by the user from the public API.
+The history window is fixed (2021-03-24 → 2026-12-20), so all VRP and backtest results are deterministic given the data. On first run the script also takes a *new* live option snapshot and downloads the latest ~24h of trades. The `--haircuts` flag pins the hedging tables to the published values. The snapshot-validation and markout tables reflect the day you run them (`--refresh-trades` appends new trades to an existing cache). Raw and derived market data are cached in `data/` and not committed. Deribit data is fetched by the user from the public API.
 
 ```
 src/cvrp/
@@ -177,9 +237,11 @@ src/cvrp/
   pricing.py   Black-76 price/Greeks/implied vol, model-free variance, variance interpolation
   vrp.py       realised variance, daily VRP panel, Newey-West stats, regressions, regimes
   surface.py   snapshot checks: DVOL reconstruction, parity, DVOL-ATM gap, ATM spread
-  hedging.py   delta-hedged short-straddle engine with fees and funding
+  hedging.py   delta-hedged short-straddle engine with fees, funding, fixed and Whalley-Wilmott bands
+  markouts.py  recent-trade download, effective spread and delta-hedged markouts
   plots.py     figures
-scripts/run_all.py   end-to-end reproduction
+scripts/run_all.py        end-to-end reproduction
+scripts/record_trades.py  append the latest public trades to the local cache
 tests/               unit and property tests
 results/             summary.json, tables.md, CSVs, figures/
 ```
@@ -192,10 +254,12 @@ results/             summary.json, tables.md, CSVs, figures/
 * Christensen, B. J. & Prabhala, N. R. (1998). The Relation Between Implied and Realized Volatility. *Journal of Financial Economics*, 50(2), 125–150.
 * Demeterfi, K., Derman, E., Kamal, M. & Zou, J. (1999). A Guide to Volatility and Variance Swaps. *Journal of Derivatives*, 6(4), 9–32.
 * Derman, E. (1999). When You Cannot Hedge Continuously: The Corrections of Black-Scholes. *Risk*, 12(1), 82–85.
+* Whalley, A. E. & Wilmott, P. (1997). An Asymptotic Analysis of an Optimal Hedging Model for Option Pricing with Transaction Costs. *Mathematical Finance*, 7(3), 307–324.
+* Huang, R. D. & Stoll, H. R. (1997). The Components of the Bid-Ask Spread: A General Approach. *Review of Financial Studies*, 10(4), 995–1034.
 * Newey, W. & West, K. (1987). A Simple, Positive Semi-Definite, Heteroskedasticity and Autocorrelation Consistent Covariance Matrix. *Econometrica*, 55(3), 703–708.
 * Cboe Global Markets. *Cboe Volatility Index (VIX) White Paper*.
 * Deribit. *DVOL – Deribit Implied Volatility Index* (methodology announcement and API documentation). Market data © Deribit, retrieved from the public API and not redistributed here.
 
-**What is reused and what is new.** The implied-variance input is Deribit's published DVOL index (exchange-computed, VIX methodology); it is used as-is. The VRP measurement follows Carr & Wu (2009), and the hedged-option P&L follows Bakshi & Kapadia (2003). All code in this repository is an independent implementation of those published methods. No licensed, runnable reference implementation with redistributable crypto-options data was found: the QuantCode-Eval benchmark contains no crypto-options task, and the closest academic code release (QuantLet `hedging_cc`) carries no license. New here: the DVOL reconstruction and parity checks on inverse-option quotes; the execution-haircut, fee and funding decomposition of the hedged short-straddle book; the rebalancing-frequency comparison against Derman's (1999) discretisation bound; and the BTC/ETH comparison.
+**What is reused and what is new.** The implied-variance input is Deribit's published DVOL index (exchange-computed, VIX methodology); it is used as-is. The VRP measurement follows Carr & Wu (2009), and the hedged-option P&L follows Bakshi & Kapadia (2003). All code in this repository is an independent implementation of those published methods. No licensed, runnable reference implementation with redistributable crypto-options data was found: the QuantCode-Eval benchmark contains no crypto-options task, and the closest academic code release (QuantLet `hedging_cc`) carries no license. New here: the DVOL reconstruction and parity checks on inverse-option quotes; the execution-haircut, fee and funding decomposition of the hedged short-straddle book; the rebalancing-frequency comparison against Derman's (1999) discretisation bound; the fixed-band vs Whalley–Wilmott vs fixed-interval comparison, including its crash-regime reversal; the markout study of real Deribit fills; and the BTC/ETH comparison.
 
 Licensed under the MIT License.

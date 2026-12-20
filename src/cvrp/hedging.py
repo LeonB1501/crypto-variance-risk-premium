@@ -38,7 +38,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .pricing import black_vega, straddle_delta, straddle_price
+from .pricing import black_gamma, black_vega, straddle_delta, straddle_price
 from .vrp import HOURS_PER_YEAR, NW_LAGS, TENOR_HOURS, hac_mean
 
 
@@ -52,10 +52,20 @@ class HedgeConfig:
     delivery_fee: float = 0.00015             # 1.5 bp of underlying on ITM settlement, capped
     include_funding: bool = True
     tenor_hours: int = TENOR_HOURS
+    delta_band: float | None = None           # hourly check; re-hedge to target when |target - q| > band
+    ww_risk_aversion: float | None = None     # hourly check; Whalley-Wilmott band, re-hedge to band edge
 
     @property
     def label(self) -> str:
+        if self.delta_band is not None:
+            return f"band {self.delta_band:g}"
+        if self.ww_risk_aversion is not None:
+            return f"WW {self.ww_risk_aversion:g}"
         return "Unhedged" if self.rebalance_hours is None else f"{self.rebalance_hours}h"
+
+    @property
+    def uses_band(self) -> bool:
+        return self.delta_band is not None or self.ww_risk_aversion is not None
 
 
 def _paths(hourly: pd.DataFrame, tenor: int) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray, np.ndarray]:
@@ -90,7 +100,9 @@ def hedge_paths(S: np.ndarray, funding: np.ndarray, iv: np.ndarray, cfg: HedgeCo
     vega0 = 2.0 * black_vega(S[:, 0], K, tau[0], sigma)
     payoff = np.abs(S[:, -1] - K)
 
-    if cfg.rebalance_hours is None:
+    if cfg.uses_band:
+        q = _band_positions(S, K, tau, sigma, cfg)
+    elif cfg.rebalance_hours is None:
         q = np.zeros((n, tenor))
     else:
         reb = np.arange(0, tenor, cfg.rebalance_hours)
@@ -115,6 +127,7 @@ def hedge_paths(S: np.ndarray, funding: np.ndarray, iv: np.ndarray, cfg: HedgeCo
         "hedge_pnl": hedge_pnl, "funding_pnl": funding_pnl,
         "perp_fees": perp_fees, "option_fees": option_fees, "total": total,
         "vega0": vega0, "spot0": S[:, 0],
+        "n_rebalances": np.count_nonzero(np.abs(trades[:, :-1]) > 1e-12, axis=1),
     }, index=index)
     out["total_vp"] = out["total"] / (out["vega0"] / 100.0)       # P&L in vol points of initial vega
     out["total_bps"] = 1e4 * out["total"] / out["spot0"]          # P&L in bp of underlying notional
@@ -136,6 +149,38 @@ def funding_exposure(hourly: pd.DataFrame, tenor: int = TENOR_HOURS) -> dict[str
             "corr_delta_funding": float(np.corrcoef(q.ravel(), f.ravel())[0, 1])}
 
 
+def _band_positions(S: np.ndarray, K: np.ndarray, tau: np.ndarray, sigma: np.ndarray,
+                    cfg: HedgeConfig) -> np.ndarray:
+    r"""Hedge positions under a no-trade band around the Black-76 delta, checked every hour.
+
+    * Fixed band: re-hedge fully to the target delta when ``|Delta - q| > b``.
+    * Whalley & Wilmott (1997) asymptotically optimal band under proportional cost
+      ``lambda`` and exponential utility with risk aversion ``gamma``:
+
+      .. math:: H = \Big(\tfrac{3}{2}\,\lambda\,S\,\Gamma^2 / \gamma\Big)^{1/3},
+
+      with ``gamma = gamma' / S_0`` so the input ``gamma'`` is scale-free; trades
+      only to the nearest edge of the band.
+    """
+    n, tenor = S.shape[0], S.shape[1] - 1
+    q = np.zeros((n, tenor))
+    pos = np.zeros(n)
+    for j in range(tenor):
+        target = straddle_delta(S[:, j], K, tau[j], sigma)
+        if j == 0:
+            pos = target.copy()
+        elif cfg.delta_band is not None:
+            move = np.abs(target - pos) > cfg.delta_band
+            pos = np.where(move, target, pos)
+        else:
+            gamma_s = 2.0 * black_gamma(S[:, j], K, tau[j], sigma) * S[:, j]   # dimensionless S*Gamma
+            H = np.minimum((1.5 * cfg.perp_taker_fee * gamma_s**2 * (S[:, 0] / S[:, j])
+                            / cfg.ww_risk_aversion) ** (1 / 3), 1.0)
+            pos = np.clip(pos, target - H, target + H)
+        q[:, j] = pos
+    return q
+
+
 def summarize_trades(trades: pd.DataFrame, label: str) -> dict[str, float]:
     x = trades["total_vp"]
     mean, t = hac_mean(x, NW_LAGS)
@@ -155,4 +200,8 @@ def summarize_trades(trades: pd.DataFrame, label: str) -> dict[str, float]:
         "perp_fees_bps": float((1e4 * trades["perp_fees"] / notional).mean()),
         "option_fees_bps": float((1e4 * trades["option_fees"] / notional).mean()),
         "funding_bps": float((1e4 * trades["funding_pnl"] / notional).mean()),
+        "mean_rebalances": float(trades["n_rebalances"].mean()),
+        # robustness: dispersion without trades started during the April-June 2021 crash
+        "std_vp_ex_2021q2": float(x[(x.index < "2021-04-01") | (x.index >= "2021-07-01")].std())
+        if isinstance(x.index, pd.DatetimeIndex) else float("nan"),
     }

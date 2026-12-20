@@ -182,3 +182,50 @@ def live_smiles(snap: pd.DataFrame, ccy: str, dvol: float, recon: float, atm: fl
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=3, fontsize=7.5)
     fig.tight_layout()
     _save(fig, path)
+
+
+def hedging_frontier(frontiers: dict[str, pd.DataFrame], path: Path) -> None:
+    """P&L dispersion vs perpetual fees for fixed-interval, fixed-band and Whalley-Wilmott hedging."""
+    fig, axes = plt.subplots(1, len(frontiers), figsize=(4.2 * len(frontiers), 4))
+    styles = {"Fixed interval": (COLORS["BTC"], "o"), "Fixed delta band": (COLORS["ETH"], "s"),
+              "Whalley-Wilmott band": (ACCENT, "^")}
+    for ax, (ccy, f) in zip(axes, frontiers.items()):
+        for fam, (c, mk) in styles.items():
+            g = f[f["family"] == fam].sort_values("perp_fees_bps")
+            ax.plot(g["perp_fees_bps"], g["std_vp"], color=c, marker=mk, ms=4.5, label=fam)
+            for _, r in g.iterrows():
+                ax.annotate(r["param"], (r["perp_fees_bps"], r["std_vp"]), textcoords="offset points",
+                            xytext=(4, 3), fontsize=6.5, color=MUTED)
+        ax.set_xlabel("Perpetual hedge fees per trade (bp of notional)")
+        ax.set_title(ccy, fontsize=9.5)
+    axes[0].set_ylabel("Std dev of net P&L (vol pts)")
+    axes[0].legend(fontsize=8)
+    fig.suptitle("Hedging risk vs hedging cost: fixed intervals, fixed delta bands, Whalley-Wilmott bands",
+                 x=0.01, ha="left", fontweight="bold")
+    fig.tight_layout()
+    _save(fig, path)
+
+
+def markout_curves(summaries: dict[str, pd.DataFrame], horizons: list[int], path: Path) -> None:
+    """Delta-hedged markouts (vega-weighted) by trade-size bucket, with 95% clustered CIs."""
+    fig, axes = plt.subplots(1, len(summaries), figsize=(10, 4), sharey=True)
+    palette = {"screen: small": COLORS["BTC"], "screen: medium": ACCENT,
+               "screen: large (top 10%)": COLORS["ETH"]}
+    xs = [0] + list(range(1, len(horizons) + 1))
+    for ax, (ccy, s) in zip(axes, summaries.items()):
+        for _, r in s.iterrows():
+            if r["bucket"] not in palette:
+                continue
+            y = np.array([r["edge_vp"]] + [r[f"hedged_{h}m_vp"] for h in horizons])
+            se = np.array([r["edge_se"]] + [r[f"hedged_{h}m_se"] for h in horizons])
+            c = palette[r["bucket"]]
+            ax.plot(xs, y, color=c, marker="o", ms=4, label=f"{r['bucket']} (n={int(r['n_trades'])})")
+            ax.fill_between(xs, y - 1.96 * se, y + 1.96 * se, color=c, alpha=0.12, lw=0)
+        ax.axhline(0, color=INK, lw=0.8)
+        ax.set_xticks(xs, ["at fill"] + [f"{h}m" if h < 60 else f"{h // 60}h" for h in horizons])
+        ax.set_xlabel("Horizon after the trade")
+        ax.set_title(f"{ccy}: passive side's edge vs mark, delta-hedged")
+        ax.legend(fontsize=7.5, loc="lower left")
+    axes[0].set_ylabel("Vol pts per unit vega traded")
+    fig.tight_layout()
+    _save(fig, path)

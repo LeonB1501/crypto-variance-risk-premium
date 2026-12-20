@@ -107,3 +107,41 @@ def test_short_vol_earns_variance_spread():
 def test_parse_expiry():
     assert parse_expiry("BTC-26MAR27-82000-C") == pd.Timestamp("2027-03-26 08:00", tz="UTC")
     assert parse_expiry("ETH-3JAN27-3000-P") == pd.Timestamp("2027-01-03 08:00", tz="UTC")
+
+
+def test_zero_band_equals_hourly_hedging_and_ww_band_reduces_trading():
+    S = _gbm(300, 720, 0.6, seed=11)
+    fund, iv = np.zeros_like(S), np.full(300, 0.6)
+    hourly = hedge_paths(S, fund, iv, HedgeConfig(rebalance_hours=1))
+    band0 = hedge_paths(S, fund, iv, HedgeConfig(delta_band=0.0))
+    assert np.allclose(hourly["total"], band0["total"])
+    ww = hedge_paths(S, fund, iv, HedgeConfig(ww_risk_aversion=10))
+    assert ww["perp_fees"].mean() < hourly["perp_fees"].mean()
+
+
+def test_markout_signs():
+    """Taker buys a call 1 vol pt above mark: edge > 0; an up-move hurts the unhedged
+    maker but not the delta-hedged one (to first order); a vol rise hurts both."""
+    from cvrp.markouts import compute_markouts
+
+    t0 = pd.Timestamp("2026-12-01 12:00", tz="UTC")
+    Fi, Kc, Tc = 50_000.0, 52_000.0, 30 / 365
+    mark = float(black_price(Fi, Kc, Tc, 0.60, True)) / Fi
+    px = float(black_price(Fi, Kc, Tc, 0.61, True)) / Fi
+    trades = pd.DataFrame({
+        "timestamp": [int(t0.timestamp() * 1000)], "instrument_name": ["BTC-31DEC26-52000-C"],
+        "price": [px], "mark_price": [mark], "index_price": [Fi], "direction": ["buy"],
+        "amount": [1.0], "block_trade_id": [np.nan], "combo_id": [np.nan]})
+    idx = pd.date_range(t0 - pd.Timedelta("5min"), t0 + pd.Timedelta("5h"), freq="1min")
+    flat = pd.DataFrame({"perp": Fi, "dvol": 60.0}, index=idx)
+    up = flat.copy()
+    up.loc[up.index > t0, "perp"] = Fi * 1.01
+    volup = flat.copy()
+    volup.loc[volup.index > t0, "dvol"] = 62.0
+    m_flat = compute_markouts(trades, flat).iloc[0]
+    assert m_flat["edge_vp"] > 0.9 and m_flat["mo_60m_vp"] == pytest.approx(m_flat["edge_vp"])
+    m_up = compute_markouts(trades, up).iloc[0]
+    assert m_up["mo_60m_vp"] < m_flat["mo_60m_vp"] - 1
+    assert m_up["mo_hedged_60m_vp"] == pytest.approx(m_flat["edge_vp"], abs=0.25)  # residual = gamma
+    m_vol = compute_markouts(trades, volup).iloc[0]
+    assert m_vol["mo_hedged_60m_vp"] == pytest.approx(m_flat["edge_vp"] - 2, abs=0.1)

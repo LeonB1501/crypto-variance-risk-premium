@@ -7,6 +7,8 @@
 3. Variance risk premium statistics (theoretical, frictionless benchmark).
 4. Extension: discretely delta-hedged short straddles across rebalancing
    frequencies with fees and funding, plus a break-even haircut analysis.
+5. Extension: fixed delta bands and Whalley-Wilmott bands vs fixed intervals.
+6. Extension: markouts of recent Deribit option trades (spread vs adverse selection).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import pandas as pd
 from cvrp import plots
 from cvrp.data import load_history, load_snapshot
 from cvrp.hedging import HedgeConfig, funding_exposure, simulate_short_straddles, summarize_trades
+from cvrp.markouts import HORIZONS_MIN, compute_markouts, load_trades, summarize_markouts
 from cvrp.surface import add_quote_ivs, atm_30d_vol, atm_half_spread_vol, parity_check, reconstruct_dvol
 from cvrp.vrp import build_daily_panel, by_regime, by_year, forecast_regression, summarize_vrp
 
@@ -31,12 +34,15 @@ START, END = "2021-03-24", "2026-12-20"
 CURRENCIES = ["BTC", "ETH"]
 FREQUENCIES = [None, 24, 12, 8, 4, 2, 1]
 HAIRCUTS = np.arange(0, 16, 1.0)
+DELTA_BANDS = [0.02, 0.05, 0.1, 0.2, 0.3]
+WW_RISK_AVERSION = [1, 3, 10, 30, 100]
 
 
-def main(refresh: bool, refresh_snapshot: bool, haircut_override: dict[str, float]) -> None:
+def main(refresh: bool, refresh_snapshot: bool, refresh_trades: bool, haircut_override: dict[str, float]) -> None:
     FIGS.mkdir(parents=True, exist_ok=True)
     summary: dict = {"sample": {"start": START, "end": END}}
     panels, regimes, freq_tables, curves, measured, daily_trades = {}, {}, {}, {}, {}, {}
+    frontiers, markout_tables = {}, {}
     md: list[str] = []
 
     for ccy in CURRENCIES:
@@ -98,6 +104,36 @@ def main(refresh: bool, refresh_snapshot: bool, haircut_override: dict[str, floa
         summary[f"{ccy}_straddle_frictionless_24h"] = summarize_trades(ref, "24h frictionless at DVOL")
         plots.hedged_distributions(dists, ccy, FIGS / f"{ccy.lower()}_hedged_pnl_distribution.png")
 
+        # --- extension: no-trade bands vs fixed intervals --------------------
+        f_rows = [{**r, "family": "Fixed interval", "param": r["strategy"]}
+                  for r in rows if r["strategy"] != "Unhedged"]
+        for b in DELTA_BANDS:
+            tr = simulate_short_straddles(hourly, HedgeConfig(delta_band=b, vol_haircut=haircut))
+            f_rows.append({**summarize_trades(tr, f"band {b:g}"), "family": "Fixed delta band", "param": f"{b:g}"})
+        for g in WW_RISK_AVERSION:
+            tr = simulate_short_straddles(hourly, HedgeConfig(ww_risk_aversion=g, vol_haircut=haircut))
+            f_rows.append({**summarize_trades(tr, f"WW {g:g}"), "family": "Whalley-Wilmott band", "param": f"{g:g}"})
+        frontiers[ccy] = pd.DataFrame(f_rows)
+        summary[f"{ccy}_hedging_bands"] = [r for r in f_rows if r["family"] != "Fixed interval"]
+        cols = ["family", "param", "mean_vp", "nw_t", "std_vp", "std_vp_ex_2021q2", "cvar05_vp",
+                "perp_fees_bps", "mean_rebalances"]
+        md += [f"### {ccy}: fixed intervals vs no-trade bands (hourly checks; haircut {haircut:.1f} vol pts)\n",
+               frontiers[ccy][cols].round(2).to_markdown(index=False), ""]
+
+        # --- extension: markouts of recent trades ----------------------------
+        trades, minute = load_trades(ccy, refresh=refresh_trades or not (ROOT / "data" / f"{ccy.lower()}_option_trades.csv.gz").exists())
+        mk = compute_markouts(trades, minute)
+        markout_tables[ccy] = summarize_markouts(mk)
+        summary[f"{ccy}_markouts"] = {
+            "window_start": str(mk["time"].min()), "window_end": str(mk["time"].max()),
+            "n_trades_raw": int(len(trades)), "n_trades_used": int(len(mk)),
+            "table": markout_tables[ccy].to_dict(orient="records")}
+        mcols = ["bucket", "n_trades", "median_notional_usd", "edge_vp", "edge_se"] + \
+                [c for h in HORIZONS_MIN for c in (f"hedged_{h}m_vp", f"hedged_{h}m_se")]
+        md += [f"### {ccy}: markouts of option trades {mk['time'].min():%Y-%m-%d %H:%M} to "
+               f"{mk['time'].max():%Y-%m-%d %H:%M} UTC (vega-weighted, vol pts, SE clustered by hour)\n",
+               markout_tables[ccy][mcols].round(2).to_markdown(index=False), ""]
+
         c_rows = []
         for hc in HAIRCUTS:
             tr = simulate_short_straddles(hourly, HedgeConfig(rebalance_hours=24, vol_haircut=hc))
@@ -114,6 +150,10 @@ def main(refresh: bool, refresh_snapshot: bool, haircut_override: dict[str, floa
     plots.frequency_tradeoff(freq_tables, FIGS / "hedging_frequency_tradeoff.png")
     plots.breakeven(curves, measured, FIGS / "breakeven_haircut.png")
     plots.trade_pnl_timeline(daily_trades, FIGS / "hedged_pnl_timeline.png")
+    eth = frontiers["ETH"]
+    frontier_panels = {**frontiers, "ETH excl. Apr-Jun 2021 starts": eth.assign(std_vp=eth["std_vp_ex_2021q2"])}
+    plots.hedging_frontier(frontier_panels, FIGS / "hedging_band_frontier.png")
+    plots.markout_curves(markout_tables, HORIZONS_MIN, FIGS / "trade_markouts.png")
 
     for ccy in CURRENCIES:
         freq_tables[ccy].assign(currency=ccy).to_csv(RESULTS / f"{ccy.lower()}_hedging_frequency.csv", index=False)
@@ -139,9 +179,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--refresh", action="store_true", help="re-download the hourly history")
     ap.add_argument("--refresh-snapshot", action="store_true", help="take a new live option snapshot")
+    ap.add_argument("--refresh-trades", action="store_true",
+                    help="append the latest ~24h of public option trades to the local cache")
     ap.add_argument("--haircuts", default="",
                     help="override the snapshot-measured vol haircuts, e.g. BTC=3.30,ETH=6.16 "
                          "(a new clone takes a new snapshot, so this pins the published tables)")
     args = ap.parse_args()
     override = {k: float(v) for k, v in (kv.split("=") for kv in args.haircuts.split(",") if kv)}
-    main(args.refresh, args.refresh_snapshot, override)
+    main(args.refresh, args.refresh_snapshot, args.refresh_trades, override)
